@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Check your answers – Riverbend County</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header><p>Riverbend County (demo)</p></header>
+<main id="main">
+<h1>Check your answers</h1>
+<p class="steps">Step 2 of 2</p>
+<dl>
+  <dt>Full name</dt><dd id="v-name"></dd>
+  <dt>Street address</dt><dd id="v-address"></dd>
+  <dt>Licence plate</dt><dd id="v-plate"></dd>
+  <dt>Permit length</dt><dd id="v-length"></dd>
+</dl>
+<form action="/done/" method="get">
+  <button type="submit">Submit application</button>
+</form>
+<p><a href="/apply/">Change your answers</a></p>
+<script>
+  const q = new URLSearchParams(location.search);
+  for (const k of ["name", "address", "plate", "length"]) {
+    document.getElementById("v-" + k).textContent = q.get(k) || "Not given";
+  }
+</script>
+</main>
+<footer>A demo service for testing limena's journey check. Riverbend County is not a real organization.</footer>
+</body>
+</html>

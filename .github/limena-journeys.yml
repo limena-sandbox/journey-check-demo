@@ -1,0 +1,15 @@
+# Which source paths belong to which journey steps (positions start at 1).
+journeys:
+  apply-for-a-parking-permit:
+    - paths: ["site/index.html"]
+      steps: [1]
+    - paths: ["site/apply/**"]
+      steps: [2]
+    - paths: ["site/review/**"]
+      steps: [3]
+    - paths: ["site/done/**"]
+      steps: [4]
+always:
+  - "site/styles.css"
+ignore:
+  - "README.md"

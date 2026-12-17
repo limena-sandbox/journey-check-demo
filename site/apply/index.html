@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your details – Riverbend County</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header><p>Riverbend County (demo)</p></header>
+<main id="main">
+<h1>Your details</h1>
+<p class="steps">Step 1 of 2</p>
+<form action="/review/" method="get">
+  <label for="name">Full name</label>
+  <input id="name" name="name" autocomplete="name" required>
+  <label for="address">Street address</label>
+  <p class="hint" id="address-hint">The address in the permit zone, for example 12 Elm Street.</p>
+  <input id="address" name="address" autocomplete="street-address" aria-describedby="address-hint" required>
+  <label for="plate">Licence plate</label>
+  <input id="plate" name="plate" autocapitalize="characters" required>
+  <label for="length">Permit length</label>
+  <select id="length" name="length">
+    <option>6 months</option>
+    <option selected>12 months</option>
+  </select>
+  <button type="submit">Continue</button>
+</form>
+</main>
+<footer>A demo service for testing limena's journey check. Riverbend County is not a real organization.</footer>
+</body>
+</html>
