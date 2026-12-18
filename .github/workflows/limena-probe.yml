@@ -1,0 +1,40 @@
+# Throwaway probe for docs/specs/journey-check-easy-setup.md, "Verify first".
+# Lives ONLY on this branch: if it runs on a deployment event, GitHub read
+# the workflow file from the deployed commit, not from main.
+name: limena probe
+on:
+  pull_request:
+  deployment:
+  deployment_status:
+  status:
+permissions:
+  contents: read
+  pull-requests: read
+  deployments: read
+  statuses: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Event and context
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          echo "PROBE_FILE=branch probe/deployment-events"
+          echo "event=$EVENT_NAME GITHUB_SHA=$GITHUB_SHA GITHUB_REF=$GITHUB_REF GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF"
+          jq 'del(.repository, .sender, .organization, .installation, .pull_request.base.repo, .pull_request.head.repo, .branches)' "$GITHUB_EVENT_PATH"
+      - name: Pull requests for the deployed commit
+        if: github.event_name == 'deployment_status' || github.event_name == 'deployment' || github.event_name == 'status'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.deployment.sha || github.event.sha }}
+        run: |
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" \
+            | jq '[.[] | {number, state, head_sha: .head.sha, head_ref: .head.ref, head_repo: .head.repo.full_name, base: .base.ref}]'
+      - name: OIDC claims (payload only, never the token)
+        run: |
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=limena-probe" | jq -r .value)
+          P=$(echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+'); while [ $(( ${#P} % 4 )) -ne 0 ]; do P="$P="; done
+          echo "$P" | base64 -d | jq '{event_name, ref, sha, workflow_ref, job_workflow_ref, environment, sub, repository_id, head_ref, base_ref}'
