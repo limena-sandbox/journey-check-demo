@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "limena": {
+      "type": "http",
+      "url": "https://console.limena.app/api/mcp"
+    }
+  }
+}
