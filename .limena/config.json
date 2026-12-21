@@ -1,0 +1,6 @@
+{
+  "$comment": "Written by limena's Install CI. Tells coding agents and scripts which limena program this repository belongs to.",
+  "programId": "8125a9b7-b221-406d-b025-dba0d585c858",
+  "api": "https://console.limena.app",
+  "mcp": "https://console.limena.app/api/mcp"
+}
