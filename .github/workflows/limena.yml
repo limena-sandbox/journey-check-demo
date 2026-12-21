@@ -1,0 +1,733 @@
+# limena accessibility check
+#
+# This workflow runs the limena scanner against the PR preview URL, fails the
+# check on deterministic failures only, and posts everything else as a single
+# non-blocking review on the pull request.
+#
+# What blocks: the seven WCAG criteria limena assesses deterministically —
+# 1.3.1 Info and Relationships, 1.3.4 Orientation, 1.4.3 Contrast (Minimum),
+# 2.4.1 Bypass Blocks, 2.5.8 Target Size (Minimum), 4.1.1 Parsing, and 4.1.2
+# Name, Role, Value.
+#
+# What does not block: everything else, including missing alt text (1.1.1),
+# keyboard traps (2.1.2), focus visibility (2.4.7) and generic link text
+# (2.4.4). These are real findings — they are reported as review comments,
+# with a committable suggestion where limena can write one — but the verdict on
+# them needs a person, so they never fail the build on their own.
+#
+# Required setup:
+#   1. Repo Settings -> Secrets and variables -> Actions
+#      - Nothing for signing in: each job asks GitHub for a short-lived OIDC
+#        token for limena (id-token: write). Optional instead: the secret
+#        LIMENA_API_KEY, a "CI check only" key; when set, it is used.
+#      - Nothing for the preview either: the workflow waits for your host's
+#        preview of the commit (a Netlify deploy preview, a GitHub
+#        deployment, or a Vercel preview once Vercel is connected in limena).
+#        Optional instead: the variable LIMENA_PREVIEW_URL, a template such
+#        as https://pr-${PR_NUMBER}.preview.example.com; when set, it is used.
+#   2. Merge this workflow into main. The check runs on every
+#      pull request opened against main.
+#
+# See .github/limena-ci.md for details + per-rule severity overrides.
+#
+# A second job, journeys, walks the journeys this change affects on the same
+# preview site and fails only when one of them is broken. It posts one comment,
+# edited in place, and uploads limena-journeys.json for coding agents. It sends
+# limena the names (not contents) of the changed files, the branch name and,
+# if present, .github/limena-journeys.yml. See "The journey check" in
+# .github/limena-ci.md.
+
+name: limena accessibility check
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      preview_url:
+        description: "Preview URL to scan (override LIMENA_PREVIEW_URL)"
+        required: false
+
+# Nothing by default. Each job below asks for exactly what it uses, so a job
+# added here later starts with no access rather than the repository's default.
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      # Finding the preview: the host's commit status (Netlify) or GitHub
+      # deployment for this commit. Read only.
+      statuses: read
+      deployments: read
+      # Keyless sign-in: lets this job ask GitHub for a short-lived token
+      # whose audience is limena. Not issued to a pull request from a fork.
+      id-token: write
+    steps:
+      - name: Find the preview
+        id: url
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEMPLATE: ${{ vars.LIMENA_PREVIEW_URL }}
+          OVERRIDE: ${{ github.event.inputs.preview_url }}
+          KEY: ${{ secrets.LIMENA_API_KEY }}
+        run: |
+          # The credential for each request to limena: LIMENA_API_KEY when that
+          # secret is set; otherwise a GitHub OIDC token for limena (keyless), minted
+          # fresh each time because it expires within minutes.
+          limena_token() {
+            if [ -n "${KEY:-}" ]; then printf '%s' "$KEY"; return 0; fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::No LIMENA_API_KEY secret, and GitHub issued this run no OIDC token (a pull request from a fork gets neither). See \"Signing in\" in .github/limena-ci.md." >&2
+              return 1
+            fi
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "https://console.limena.app" '$a|@uri')" | jq -er .value
+          }
+          # The preview to check, in this order: a manual run's preview_url; the
+          # LIMENA_PREVIEW_URL variable, with ${PR_NUMBER} filled in; then what the
+          # host reports for this commit, waited for while it builds:
+          #   - a commit status carrying the preview (Netlify's deploy-preview),
+          #   - a GitHub deployment of this commit (Vercel with GitHub deployments on,
+          #     and most other hosts),
+          #   - limena's Vercel connection, for a Vercel project that reports neither.
+          # Production deployments are never used.
+          limena_preview() {
+            if [ -n "${OVERRIDE:-}" ]; then printf '%s' "$OVERRIDE"; return 0; fi
+            # The placeholder is quoted as a pattern so every bash reads it literally.
+            PLACEHOLDER='${PR_NUMBER}'
+            if [ -n "${TEMPLATE:-}" ]; then printf '%s' "${TEMPLATE//"$PLACEHOLDER"/$PR_NUMBER}"; return 0; fi
+            if [ -z "${SHA:-}" ]; then
+              echo "::error::No preview address for this run. Pass preview_url, or set the LIMENA_PREVIEW_URL variable." >&2
+              return 1
+            fi
+            GH_API="${GITHUB_API_URL:-https://api.github.com}"
+            ASK_LIMENA=1
+            DEADLINE=$(( $(date +%s) + ${LIMENA_PREVIEW_WAIT_SECONDS:-600} ))
+            while :; do
+              URL=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$GH_API/repos/$REPO/commits/$SHA/statuses?per_page=100" 2>/dev/null \
+                | jq -r 'first(.[] | select(.state == "success" and (.context | test("^netlify/.+/deploy-preview$")) and ((.target_url // "") | startswith("https://"))) | .target_url) // empty') || URL=""
+              if [ -z "$URL" ]; then
+                IDS=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "$GH_API/repos/$REPO/deployments?sha=$SHA&per_page=20" 2>/dev/null \
+                  | jq -r '.[] | select(.production_environment != true and ((.environment // "") | test("^production$"; "i") | not)) | .id') || IDS=""
+                for ID in $IDS; do
+                  URL=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                    "$GH_API/repos/$REPO/deployments/$ID/statuses?per_page=1" 2>/dev/null \
+                    | jq -r 'first(.[] | select(.state == "success") | .environment_url // empty) // empty') || URL=""
+                  case "$URL" in https://*) break ;; *) URL="" ;; esac
+                done
+              fi
+              if [ -z "$URL" ] && [ "$ASK_LIMENA" = 1 ]; then
+                TOKEN=$(limena_token) || return 1
+                ANSWER=$(curl -fsS --max-time 30 -H "Authorization: Bearer $TOKEN" \
+                  "https://console.limena.app/api/ci/preview?engagement_id=8125a9b7-b221-406d-b025-dba0d585c858&sha=$SHA" 2>/dev/null) || ANSWER=""
+                case "$(printf '%s' "$ANSWER" | jq -r '.state // empty' 2>/dev/null)" in
+                  ready) URL=$(printf '%s' "$ANSWER" | jq -r '.url // empty') ;;
+                  not_connected)
+                    ASK_LIMENA=0
+                    MSG=$(printf '%s' "$ANSWER" | jq -r '.error // empty')
+                    if [ -n "$MSG" ]; then echo "::warning::$MSG" >&2; fi ;;
+                esac
+              fi
+              if [ -n "$URL" ]; then printf '%s' "$URL"; return 0; fi
+              if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+                echo "::error::No preview of this commit after 10 minutes. limena finds a Netlify deploy preview, a GitHub deployment, or a Vercel preview once Vercel is connected in limena (Integrations). Or set the LIMENA_PREVIEW_URL variable. See \"Finding your preview\" in .github/limena-ci.md." >&2
+                return 1
+              fi
+              echo "Waiting for this commit's preview..." >&2
+              sleep "${LIMENA_POLL_SECONDS:-15}"
+            done
+          }
+          URL=$(limena_preview) || exit 1
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Scanning: $URL"
+
+      - name: Queue audit
+        id: queue
+        env:
+          URL: ${{ steps.url.outputs.url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REF: ${{ github.event.pull_request.head.ref }}
+          KEY: ${{ secrets.LIMENA_API_KEY }}
+        run: |
+          # The credential for each request to limena: LIMENA_API_KEY when that
+          # secret is set; otherwise a GitHub OIDC token for limena (keyless), minted
+          # fresh each time because it expires within minutes.
+          limena_token() {
+            if [ -n "${KEY:-}" ]; then printf '%s' "$KEY"; return 0; fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::No LIMENA_API_KEY secret, and GitHub issued this run no OIDC token (a pull request from a fork gets neither). See \"Signing in\" in .github/limena-ci.md." >&2
+              return 1
+            fi
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "https://console.limena.app" '$a|@uri')" | jq -er .value
+          }
+          TOKEN=$(limena_token) || exit 1
+          # jq builds the body, never string pasting: a branch name or URL
+          # holding a quote would otherwise add or overwrite fields. A manual
+          # run has no pull request, so its number, commit and branch are null.
+          jq -n --arg u "$URL" --arg e "8125a9b7-b221-406d-b025-dba0d585c858" --arg n "$PR_NUMBER" \
+            --arg s "$SHA" --arg ref "$REF" \
+            '{url: $u, engagement_id: $e,
+              pr_number: (if $n == "" then null else ($n | tonumber) end),
+              sha: (if $s == "" then null else $s end),
+              ref: (if $ref == "" then null else $ref end)}' > scan-request.json
+          RESP=$(curl -fsS -X POST https://console.limena.app/api/ci/scan \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary @scan-request.json)
+          # A preview behind a sign-in limena cannot pass: not checked, never
+          # failed and never passed. The reason names the setting to change.
+          if [ "$(echo "$RESP" | jq -r '.not_checked // empty')" = "preview_protected" ]; then
+            echo "::warning::$(echo "$RESP" | jq -r '.message')"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          AUDIT_ID=$(echo "$RESP" | jq -r .audit_id)
+          DASHBOARD=$(echo "$RESP" | jq -r .dashboard_url)
+          if [ "$AUDIT_ID" = "null" ] || [ -z "$AUDIT_ID" ]; then
+            echo "::error::scan request failed: $RESP"
+            exit 1
+          fi
+          echo "audit_id=$AUDIT_ID" >> "$GITHUB_OUTPUT"
+          echo "dashboard=$DASHBOARD" >> "$GITHUB_OUTPUT"
+          echo "Audit queued: $AUDIT_ID"
+          echo "Dashboard: $DASHBOARD"
+
+      - name: Wait for audit
+        id: wait
+        if: steps.queue.outputs.skip != 'true'
+        env:
+          AUDIT_ID: ${{ steps.queue.outputs.audit_id }}
+          DASHBOARD: ${{ steps.queue.outputs.dashboard }}
+          KEY: ${{ secrets.LIMENA_API_KEY }}
+        run: |
+          # The credential for each request to limena: LIMENA_API_KEY when that
+          # secret is set; otherwise a GitHub OIDC token for limena (keyless), minted
+          # fresh each time because it expires within minutes.
+          limena_token() {
+            if [ -n "${KEY:-}" ]; then printf '%s' "$KEY"; return 0; fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::No LIMENA_API_KEY secret, and GitHub issued this run no OIDC token (a pull request from a fork gets neither). See \"Signing in\" in .github/limena-ci.md." >&2
+              return 1
+            fi
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "https://console.limena.app" '$a|@uri')" | jq -er .value
+          }
+          for i in $(seq 1 60); do
+            sleep 10
+            TOKEN=$(limena_token) || exit 1
+            STATUS_JSON=$(curl -fsS "https://console.limena.app/api/ci/status?id=$AUDIT_ID" \
+              -H "Authorization: Bearer $TOKEN")
+            STATUS=$(echo "$STATUS_JSON" | jq -r .status)
+            case "$STATUS" in
+              ready)
+                BLOCKING=$(echo "$STATUS_JSON" | jq -r '.gate.blocking_findings // "null"')
+                ADVISORY=$(echo "$STATUS_JSON" | jq -r '.gate.advisory_findings // 0')
+                if [ "$BLOCKING" = "null" ]; then
+                  # The audit finished but its findings could not be read, so
+                  # nothing here knows whether the build should pass. Failing
+                  # is the only honest answer: a green check would be a claim
+                  # about a scan nobody could open.
+                  echo "::error::audit $AUDIT_ID finished but limena could not classify its findings. See $DASHBOARD"
+                  exit 1
+                fi
+                echo "blocking=$BLOCKING" >> "$GITHUB_OUTPUT"
+                echo "advisory=$ADVISORY" >> "$GITHUB_OUTPUT"
+                echo "Deterministic failures: $BLOCKING — advisory findings: $ADVISORY"
+                echo "Full report: $DASHBOARD"
+                exit 0
+                ;;
+              failed)
+                ERR=$(echo "$STATUS_JSON" | jq -r .error_message)
+                echo "::error::audit failed: $ERR"
+                exit 1
+                ;;
+              queued|running)
+                echo "Audit $STATUS… ($i/60)"
+                ;;
+              *)
+                echo "::warning::unknown audit status: $STATUS"
+                ;;
+            esac
+          done
+          echo "::warning::audit did not finish within 10 minutes. See $DASHBOARD"
+          exit 1
+
+      # The advisory half. Every finding here is one limena can see but not
+      # judge, so this step must never decide the build: continue-on-error
+      # keeps a GitHub outage, a rate limit or an empty diff from turning a
+      # comment into a merge blocker.
+      #
+      # This is the only step that sends source to limena (the patch text of
+      # the changed files). Set the Actions variable LIMENA_SEND_DIFF to false
+      # and it does not run: the scan and the gate are unchanged, and the
+      # findings stay in the limena dashboard instead of on the pull request.
+      - name: Post advisory review
+        if: github.event_name == 'pull_request' && vars.LIMENA_SEND_DIFF != 'false' && steps.queue.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          AUDIT_ID: ${{ steps.queue.outputs.audit_id }}
+          KEY: ${{ secrets.LIMENA_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # The credential for each request to limena: LIMENA_API_KEY when that
+          # secret is set; otherwise a GitHub OIDC token for limena (keyless), minted
+          # fresh each time because it expires within minutes.
+          limena_token() {
+            if [ -n "${KEY:-}" ]; then printf '%s' "$KEY"; return 0; fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::No LIMENA_API_KEY secret, and GitHub issued this run no OIDC token (a pull request from a fork gets neither). See \"Signing in\" in .github/limena-ci.md." >&2
+              return 1
+            fi
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "https://console.limena.app" '$a|@uri')" | jq -er .value
+          }
+          # The changed files, with their patch text. Only files GitHub gives a
+          # patch for are sent: a binary or a file too large has no lines to
+          # comment on, and sending it would be handing over source for no
+          # reason.
+          curl -fsS "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            | jq '[.[] | select(.patch != null) | {filename, patch}]' > files.json
+
+          jq -n --arg id "$AUDIT_ID" --argjson n "$PR_NUMBER" --slurpfile f files.json \
+            '{audit_id: $id, pr_number: $n, files: $f[0]}' > review-request.json
+
+          TOKEN=$(limena_token) || exit 1
+          curl -fsS -X POST https://console.limena.app/api/ci/review \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary @review-request.json > review-response.json
+
+          COMMENTS=$(jq '.review.comments | length' review-response.json)
+          ADVISORY=$(jq '.gate.advisory_findings' review-response.json)
+          echo "limena returned $COMMENTS inline $([ "$COMMENTS" = "1" ] && echo comment || echo comments)"
+
+          # Nothing to say is said by saying nothing. A review on every green
+          # pull request reporting zero findings is how a team learns to scroll
+          # past limena's comments.
+          if [ "$COMMENTS" = "0" ] && [ "$ADVISORY" = "0" ]; then
+            echo "No advisory findings. No review posted."
+            exit 0
+          fi
+
+          # One review, not one comment per finding. The event is COMMENT so it
+          # lands as remarks rather than as a change request nobody asked for.
+          jq '.review' review-response.json > review.json
+          curl -fsS -X POST "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @review.json > /dev/null
+          echo "Advisory review posted."
+
+      # Last, and on its own, so the reason the build failed is one number and
+      # not a side effect of whichever step ran into something.
+      - name: Gate on deterministic failures
+        if: steps.queue.outputs.skip != 'true'
+        env:
+          BLOCKING: ${{ steps.wait.outputs.blocking }}
+          ADVISORY: ${{ steps.wait.outputs.advisory }}
+          DASHBOARD: ${{ steps.queue.outputs.dashboard }}
+        run: |
+          if [ "$BLOCKING" -gt 0 ]; then
+            echo "::error::limena found $BLOCKING deterministic accessibility failures. See $DASHBOARD"
+            exit 1
+          fi
+          echo "No deterministic failures. $ADVISORY advisory findings were posted as review comments and do not block this pull request."
+
+  # The journey check (docs: .github/limena-ci.md, "The journey check"). It
+  # walks the journeys this change touches on the preview site and fails only
+  # when one of them is broken. A newer commit cancels the run for an older
+  # one, so a late result never overwrites a newer one.
+  #
+  # Keep this on the pull_request event. It runs the pull request's own copy
+  # of .limena/journey-graph.mjs; under pull_request_target or workflow_run a
+  # fork's copy would run with LIMENA_API_KEY in reach.
+  journeys:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: limena-journeys-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+      # Finding the preview: the host's commit status (Netlify) or GitHub
+      # deployment for this commit. Read only.
+      statuses: read
+      deployments: read
+      # Keyless sign-in: lets this job ask GitHub for a short-lived token
+      # whose audience is limena. Not issued to a pull request from a fork.
+      id-token: write
+    steps:
+      - name: Find the preview
+        id: url
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEMPLATE: ${{ vars.LIMENA_PREVIEW_URL }}
+          KEY: ${{ secrets.LIMENA_API_KEY }}
+        run: |
+          # The credential for each request to limena: LIMENA_API_KEY when that
+          # secret is set; otherwise a GitHub OIDC token for limena (keyless), minted
+          # fresh each time because it expires within minutes.
+          limena_token() {
+            if [ -n "${KEY:-}" ]; then printf '%s' "$KEY"; return 0; fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::No LIMENA_API_KEY secret, and GitHub issued this run no OIDC token (a pull request from a fork gets neither). See \"Signing in\" in .github/limena-ci.md." >&2
+              return 1
+            fi
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "https://console.limena.app" '$a|@uri')" | jq -er .value
+          }
+          # The preview to check, in this order: a manual run's preview_url; the
+          # LIMENA_PREVIEW_URL variable, with ${PR_NUMBER} filled in; then what the
+          # host reports for this commit, waited for while it builds:
+          #   - a commit status carrying the preview (Netlify's deploy-preview),
+          #   - a GitHub deployment of this commit (Vercel with GitHub deployments on,
+          #     and most other hosts),
+          #   - limena's Vercel connection, for a Vercel project that reports neither.
+          # Production deployments are never used.
+          limena_preview() {
+            if [ -n "${OVERRIDE:-}" ]; then printf '%s' "$OVERRIDE"; return 0; fi
+            # The placeholder is quoted as a pattern so every bash reads it literally.
+            PLACEHOLDER='${PR_NUMBER}'
+            if [ -n "${TEMPLATE:-}" ]; then printf '%s' "${TEMPLATE//"$PLACEHOLDER"/$PR_NUMBER}"; return 0; fi
+            if [ -z "${SHA:-}" ]; then
+              echo "::error::No preview address for this run. Pass preview_url, or set the LIMENA_PREVIEW_URL variable." >&2
+              return 1
+            fi
+            GH_API="${GITHUB_API_URL:-https://api.github.com}"
+            ASK_LIMENA=1
+            DEADLINE=$(( $(date +%s) + ${LIMENA_PREVIEW_WAIT_SECONDS:-600} ))
+            while :; do
+              URL=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$GH_API/repos/$REPO/commits/$SHA/statuses?per_page=100" 2>/dev/null \
+                | jq -r 'first(.[] | select(.state == "success" and (.context | test("^netlify/.+/deploy-preview$")) and ((.target_url // "") | startswith("https://"))) | .target_url) // empty') || URL=""
+              if [ -z "$URL" ]; then
+                IDS=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "$GH_API/repos/$REPO/deployments?sha=$SHA&per_page=20" 2>/dev/null \
+                  | jq -r '.[] | select(.production_environment != true and ((.environment // "") | test("^production$"; "i") | not)) | .id') || IDS=""
+                for ID in $IDS; do
+                  URL=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                    "$GH_API/repos/$REPO/deployments/$ID/statuses?per_page=1" 2>/dev/null \
+                    | jq -r 'first(.[] | select(.state == "success") | .environment_url // empty) // empty') || URL=""
+                  case "$URL" in https://*) break ;; *) URL="" ;; esac
+                done
+              fi
+              if [ -z "$URL" ] && [ "$ASK_LIMENA" = 1 ]; then
+                TOKEN=$(limena_token) || return 1
+                ANSWER=$(curl -fsS --max-time 30 -H "Authorization: Bearer $TOKEN" \
+                  "https://console.limena.app/api/ci/preview?engagement_id=8125a9b7-b221-406d-b025-dba0d585c858&sha=$SHA" 2>/dev/null) || ANSWER=""
+                case "$(printf '%s' "$ANSWER" | jq -r '.state // empty' 2>/dev/null)" in
+                  ready) URL=$(printf '%s' "$ANSWER" | jq -r '.url // empty') ;;
+                  not_connected)
+                    ASK_LIMENA=0
+                    MSG=$(printf '%s' "$ANSWER" | jq -r '.error // empty')
+                    if [ -n "$MSG" ]; then echo "::warning::$MSG" >&2; fi ;;
+                esac
+              fi
+              if [ -n "$URL" ]; then printf '%s' "$URL"; return 0; fi
+              if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+                echo "::error::No preview of this commit after 10 minutes. limena finds a Netlify deploy preview, a GitHub deployment, or a Vercel preview once Vercel is connected in limena (Integrations). Or set the LIMENA_PREVIEW_URL variable. See \"Finding your preview\" in .github/limena-ci.md." >&2
+                return 1
+              fi
+              echo "Waiting for this commit's preview..." >&2
+              sleep "${LIMENA_POLL_SECONDS:-15}"
+            done
+          }
+          URL=$(limena_preview) || exit 1
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Checking journeys on: $URL"
+
+      # The import graph reads your code here, on this runner. Only the names
+      # of the page files that use a changed file are sent, and the next step
+      # prints them first (.github/limena-ci.md, "What this sends to limena").
+      #
+      # Actions are pinned to a full commit, not a tag: a tag can be moved to
+      # different code, a commit cannot. Dependabot ("github-actions") keeps
+      # the pins current; see .github/limena-ci.md.
+      - name: Check out the code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: List changed files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          GH_API="${GITHUB_API_URL:-https://api.github.com}"
+          # The changed file NAMES and their status. Never patch text, never contents.
+          # GitHub lists at most 3000 files for a pull request, 100 a page.
+          echo "[]" > files.json
+          PAGE=1
+          while [ "$PAGE" -le 30 ]; do
+            curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GH_API/repos/$REPO/pulls/$PR_NUMBER/files?per_page=100&page=$PAGE" > page.json
+            jq -s '.[0] + [.[1][] | {filename, status}]' files.json page.json > files.next.json
+            mv files.next.json files.json
+            if [ "$(jq 'length' page.json)" -lt 100 ]; then break; fi
+            PAGE=$((PAGE + 1))
+          done
+          echo "$(jq 'length' files.json) changed files."
+
+          # The declared map, as the pull request has it, when the repository has one.
+          rm -f map.txt
+          CODE=$(curl -sS -o map.txt -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GH_API/repos/$REPO/contents/.github/limena-journeys.yml?ref=$SHA") || CODE=000
+          if [ "$CODE" != "200" ]; then
+            rm -f map.txt
+            if [ "$CODE" != "404" ]; then
+              echo "::warning::Could not read .github/limena-journeys.yml (HTTP $CODE). Checking without it."
+            fi
+          else
+            echo "Using .github/limena-journeys.yml."
+          fi
+
+      # .limena/journey-graph.mjs: node:fs and node:path only, no network,
+      # none of your code run. Never decides the build.
+      - name: Trace changed files to pages
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          rm -f limena-graph.json graph-error.txt
+          jq -r '.[] | select(.status != "removed") | .filename' files.json > changed.txt
+          if [ ! -f .limena/journey-graph.mjs ]; then
+            echo "::notice::.limena/journey-graph.mjs is not in this repository, so journeys are chosen from file names only."
+            exit 0
+          fi
+          if ! command -v node > /dev/null 2>&1; then
+            echo "::notice::Node is not installed on this runner, so journeys are chosen from file names only."
+            echo "Node is not installed on this runner" > graph-error.txt
+            exit 0
+          fi
+          TIMEOUT=""
+          if command -v timeout > /dev/null 2>&1; then TIMEOUT="timeout 120"; fi
+          if ! $TIMEOUT node .limena/journey-graph.mjs --changed changed.txt --out limena-graph.json; then
+            echo "::warning::The import graph could not be built, so journeys are chosen from file names only."
+            echo "the import graph step failed; its log says why" > graph-error.txt
+            rm -f limena-graph.json
+          elif [ ! -f limena-graph.json ]; then
+            echo "::notice::The import graph wrote nothing, so journeys are chosen from file names only."
+            echo "the import graph step wrote no output" > graph-error.txt
+          fi
+
+      - name: Check journeys
+        id: check
+        env:
+          URL: ${{ steps.url.outputs.url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REF: ${{ github.event.pull_request.head.ref }}
+          KEY: ${{ secrets.LIMENA_API_KEY }}
+        run: |
+          set -uo pipefail
+          # The credential for each request to limena: LIMENA_API_KEY when that
+          # secret is set; otherwise a GitHub OIDC token for limena (keyless), minted
+          # fresh each time because it expires within minutes.
+          limena_token() {
+            if [ -n "${KEY:-}" ]; then printf '%s' "$KEY"; return 0; fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::No LIMENA_API_KEY secret, and GitHub issued this run no OIDC token (a pull request from a fork gets neither). See \"Signing in\" in .github/limena-ci.md." >&2
+              return 1
+            fi
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "https://console.limena.app" '$a|@uri')" | jq -er .value
+          }
+          TOKEN=$(limena_token) || exit 1
+          MAP=null
+          if [ -f map.txt ]; then MAP=$(jq -Rs . map.txt); fi
+          # The import graph, exactly as the step before printed it, when there is one.
+          echo null > graph-none.json
+          GRAPH=graph-none.json
+          if [ -f limena-graph.json ] && jq -e 'type == "object"' limena-graph.json > /dev/null 2>&1; then GRAPH=limena-graph.json; fi
+          GRAPH_ERROR=""
+          if [ -f graph-error.txt ]; then GRAPH_ERROR=$(head -c 300 graph-error.txt); fi
+          jq -n --arg e "8125a9b7-b221-406d-b025-dba0d585c858" --arg u "$URL" --arg r "$REPO" --argjson n "$PR_NUMBER" \
+            --arg s "$SHA" --arg ref "$REF" --slurpfile f files.json --argjson m "$MAP" \
+            --slurpfile g "$GRAPH" --arg ge "$GRAPH_ERROR" \
+            '{engagement_id: $e, preview_url: $u, repo: $r, pr_number: $n, sha: $s, ref: $ref, files: $f[0]} + (if $m == null then {} else {map: $m} end)
+             + (if $g[0] == null then {} else {reached_by: ($g[0].reached_by // {}), graph: ($g[0] | del(.reached_by))} end)
+             + (if $ge == "" then {} else {graph: {error: $ge}} end)' \
+            > request.json
+
+          # limena chooses the journeys this change touches and walks them on the
+          # preview, holding this request while the walks run (up to five minutes).
+          CODE=$(curl -sS --max-time 330 -o post.json -w '%{http_code}' -X POST "https://console.limena.app/api/ci/journeys" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            --data-binary @request.json) || CODE=000
+
+          LOOKUP="https://console.limena.app/api/ci/journeys/status?engagement_id=8125a9b7-b221-406d-b025-dba0d585c858&repo=$(jq -rn --arg r "$REPO" '$r|@uri')&pr_number=$PR_NUMBER&sha=$SHA"
+          case "$CODE" in
+            200)
+              STATUS_URL=$(jq -r '.status_url // empty' post.json)
+              echo "Journeys chosen for this change:"
+              jq -r '.selection[]? | "  \(.name): step \(.steps | map(tostring) | join(", ")) (\(.source))"' post.json
+              jq -r '.not_checked[]? | "  Not checked: \(.name) (\(.reason))"' post.json
+              jq -r '.warnings[]? | "::warning::\(.)"' post.json
+              if [ -z "$STATUS_URL" ]; then STATUS_URL="$LOOKUP"; fi
+              ;;
+            400|401|403|404|405)
+              echo "::error::limena refused the journey check (HTTP $CODE): $(jq -r '.error // "no reason given"' post.json 2>/dev/null)"
+              exit 1
+              ;;
+            *)
+              # The connection was cut or timed out while the walks ran. The check
+              # still exists; find it by pull request and commit.
+              echo "No answer from limena (HTTP $CODE). Looking the check up by pull request and commit."
+              STATUS_URL="$LOOKUP"
+              ;;
+          esac
+
+          # Poll until the check has a result: ten minutes at most.
+          echo '{"status":"unknown"}' > status.json
+          for i in $(seq 1 60); do
+            # A fresh credential each time: a GitHub token outlives a few polls, not ten minutes.
+            TOKEN=$(limena_token) || TOKEN=""
+            CODE=$(curl -sS --max-time 30 -o poll.json -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$STATUS_URL") || CODE=000
+            if [ "$CODE" = "200" ] && jq -e . poll.json > /dev/null 2>&1; then
+              cp poll.json status.json
+              STATUS=$(jq -r '.status // "unknown"' status.json)
+              case "$STATUS" in
+                ready|failed|cancelled) break ;;
+              esac
+              echo "Journey check $STATUS… ($i/60)"
+            else
+              echo "Journey check not readable yet (HTTP $CODE)… ($i/60)"
+            fi
+            sleep "${LIMENA_POLL_SECONDS:-10}"
+          done
+          cp status.json limena-journeys.json
+          echo "status=$(jq -r '.status // "unknown"' limena-journeys.json)" >> "$GITHUB_OUTPUT"
+          echo "verdict=$(jq -r '.verdict // ""' limena-journeys.json)" >> "$GITHUB_OUTPUT"
+
+      # For an agent: the status response, verbatim.
+      - name: Upload limena-journeys.json
+        if: always() && hashFiles('limena-journeys.json') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: limena-journeys
+          path: limena-journeys.json
+
+      # For a person. Never decides the build: a GitHub outage, a rate limit
+      # or a fork's read-only token must not turn a comment into a blocker.
+      - name: Post or update the comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          GH_API="${GITHUB_API_URL:-https://api.github.com}"
+          MARKER='<!-- limena-journeys -->'
+          STATUS=$(jq -r '.status // "unknown"' limena-journeys.json)
+          if [ "$STATUS" = "cancelled" ]; then
+            echo "A newer commit's check replaced this one; its run owns the comment."
+            exit 0
+          fi
+          # A program used for the page check alone: no journey comment at all.
+          if [ "$(jq -r '.no_journeys // false' limena-journeys.json)" = "true" ]; then
+            echo "This program has no journeys, so there is nothing to walk and no comment to post."
+            exit 0
+          fi
+          BODY=$(jq -r '.summary_markdown // empty' limena-journeys.json)
+          if [ -z "$BODY" ]; then
+            BODY="$MARKER
+          **limena: the journey check did not finish, so nothing was verified.**"
+          fi
+          case "$BODY" in
+            "$MARKER"*) ;;
+            *) BODY="$MARKER
+          $BODY" ;;
+          esac
+          jq -n --arg b "$BODY" '{body: $b}' > comment.json
+
+          # One comment per pull request, found by the marker on its first line and
+          # edited in place on every run. Only this workflow's own comment is edited.
+          ID=""
+          PAGE=1
+          while [ "$PAGE" -le 10 ]; do
+            curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GH_API/repos/$REPO/issues/$PR_NUMBER/comments?per_page=100&page=$PAGE" > comments.json
+            ID=$(jq -r --arg m "$MARKER" '[.[] | select(.user.login == "github-actions[bot]") | select((.body // "") | startswith($m))] | first | .id // empty' comments.json)
+            if [ -n "$ID" ] || [ "$(jq 'length' comments.json)" -lt 100 ]; then break; fi
+            PAGE=$((PAGE + 1))
+          done
+          if [ -n "$ID" ]; then
+            curl -fsS -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GH_API/repos/$REPO/issues/comments/$ID" --data-binary @comment.json > /dev/null
+            echo "Updated the journey check comment."
+          else
+            curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GH_API/repos/$REPO/issues/$PR_NUMBER/comments" --data-binary @comment.json > /dev/null
+            echo "Posted the journey check comment."
+          fi
+
+      # Last, and on its own: fails only when a journey is broken.
+      - name: Gate on broken journeys
+        run: |
+          set -uo pipefail
+          STATUS=$(jq -r '.status // "unknown"' limena-journeys.json)
+          VERDICT=$(jq -r '.verdict // ""' limena-journeys.json)
+          case "$STATUS" in
+            ready) ;;
+            cancelled)
+              echo "::notice::A newer commit's check replaced this one."
+              exit 0
+              ;;
+            failed)
+              # Never a pass: nothing was verified.
+              echo "::error::limena could not finish the journey check: $(jq -r '.error_message // "no reason given"' limena-journeys.json)"
+              exit 1
+              ;;
+            *)
+              echo "::error::The journey check did not finish within ten minutes, so nothing was verified."
+              exit 1
+              ;;
+          esac
+          if [ "$VERDICT" != "fail" ]; then
+            echo "Journey check: $VERDICT. Details in the pull request comment and limena-journeys.json."
+            exit 0
+          fi
+          # One line per broken step: on the file the map or the routing convention
+          # ties to it when there is one, plain otherwise.
+          jq -r '
+            def esc: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            def prop: esc | gsub(":"; "%3A") | gsub(","; "%2C");
+            .journeys[] | select(.verdict == "broken") as $j
+            | ([$j.steps[] | select(any(.findings[]?; .new == true and .verdict == "blocking"))]) as $hit
+            | if ($hit | length) == 0 then
+                "::error::" + ("\($j.name): the path completed on the live site and does not complete on this preview." | esc)
+              else
+                $hit[] as $s
+                | ([$s.findings[] | select(.new == true and .verdict == "blocking") | .title] | join("; ")) as $what
+                | ("\($j.name) · step \($s.position) of \($s.of), \($s.label): new barrier: \($what)" | esc) as $msg
+                | if (($s.files // []) | length) > 0 then ($s.files[] | "::error file=" + prop + "::" + $msg)
+                  else "::error::" + $msg end
+              end
+          ' limena-journeys.json
+          exit 1
